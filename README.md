@@ -83,6 +83,17 @@ wiederholt**, keine globalen Timeouts verkürzt und keine Ereignisprotokolle
 abgeschaltet. Funkstörungen oder ausgelastete Bluetooth-Proxys können weiterhin
 Verzögerungen verursachen.
 
+Seit 0.1.2 prüft die Integration zusätzlich einmal pro Minute das zuletzt
+empfangene Advertisement. Meldet das Schloss darin weiterhin „Status geändert“,
+obwohl Home Assistant den Status bereits gelesen hat, ändert sich das
+Advertisement bei weiteren Bedienungen nicht mehr, Home Assistant erhält keinen
+Anstoß und die Anzeige bleibt auf dem alten Stand stehen. In diesem Fall wird
+der Status jetzt selbstständig abgefragt: frühestens nach einer vollen Minute,
+dreimal im Minutenabstand, danach alle zehn Minuten. Es wird keine Verbindung
+aufgebaut, solange das Kennzeichen nicht gesetzt ist, das Schloss länger als
+30 Sekunden nicht empfangen wurde oder gerade ein Befehl läuft. Jede erzwungene
+Abfrage erscheint als Warnung im Protokoll.
+
 Seit 0.0.25 ist der Kopplungsassistent überarbeitet; 0.1.1 vereinheitlicht die
 technische Kennung. `pyNukiBT==0.0.20` bleibt bewusst festgelegt.
 

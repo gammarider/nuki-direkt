@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime, timedelta
 import logging
 from typing import TYPE_CHECKING
 
 import async_timeout
 
 from bleak import BleakError
+from bluetooth_data_tools import monotonic_time_coarse
 
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_interval
 from pyNukiBT import NukiDevice, NukiConst
 
 if TYPE_CHECKING:
@@ -23,6 +26,16 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 DEVICE_STARTUP_TIMEOUT = 300
+
+# Home Assistant only dispatches advertisements whose content changed. When the
+# beacon keeps its "state changed" bit set after one of our own reads, further
+# operations at the lock no longer change the advertisement, no callback
+# arrives and the regular poll never runs. A timer therefore re-checks the
+# last received beacon and polls if the bit stays set.
+PENDING_FLAG_CHECK_INTERVAL = timedelta(seconds=60)
+PENDING_FLAG_MAX_AGE = 30  # seconds; do not connect to a lock we do not hear
+PENDING_FLAG_FAST_ATTEMPTS = 3  # forced polls at the check interval
+PENDING_FLAG_SLOW_EVERY = 10  # afterwards only every n-th check
 
 
 class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
@@ -57,11 +70,17 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         self.last_nuki_log_entry = {"index" : 0}
         self._security_pin = security_pin
         self._unsubscribe_nuki_callbacks = None
+        self._unsubscribe_pending_flag_check = None
+        self._pending_flag_checks = 0
 
     @callback
     def _async_start(self) -> None:
         self._unsubscribe_nuki_callbacks = self.device.subscribe(
             self._nuki_device_callback
+        )
+        self._pending_flag_checks = 0
+        self._unsubscribe_pending_flag_check = async_track_time_interval(
+            self.hass, self._async_check_pending_flag, PENDING_FLAG_CHECK_INTERVAL
         )
         return super()._async_start()
 
@@ -69,7 +88,57 @@ class NukiDataUpdateCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
     def _async_stop(self) -> None:
         if self._unsubscribe_nuki_callbacks is not None:
             self._unsubscribe_nuki_callbacks()
+        if self._unsubscribe_pending_flag_check is not None:
+            self._unsubscribe_pending_flag_check()
+            self._unsubscribe_pending_flag_check = None
         return super()._async_stop()
+
+    @callback
+    def _async_check_pending_flag(self, _now: datetime | None = None) -> None:
+        """Poll when the beacon keeps signalling an unread state change."""
+        if self.hass.is_stopping:
+            return
+        service_info = bluetooth.async_last_service_info(
+            self.hass, self.address, connectable=True
+        )
+        if service_info is None:
+            return
+        beacon = service_info.manufacturer_data.get(76)
+        if not beacon or beacon[0] != 0x02:
+            # HomeKit advertisement or no beacon: says nothing about the bit.
+            return
+        if not beacon[-1] & 0x1:
+            self._pending_flag_checks = 0
+            return
+        if monotonic_time_coarse() - service_info.time > PENDING_FLAG_MAX_AGE:
+            return
+        device = self.device
+        if (
+            device._operation_lock.locked()
+            or device._connect_lock.locked()
+            or device._update_state_lock.locked()
+        ):
+            return
+        self._pending_flag_checks += 1
+        # First sighting: the regular advertisement-triggered poll may still
+        # be on its way. Only a bit that survives a full interval is stale.
+        attempt = self._pending_flag_checks - 1
+        if attempt < 1:
+            return
+        if (
+            attempt > PENDING_FLAG_FAST_ATTEMPTS
+            and (attempt - PENDING_FLAG_FAST_ATTEMPTS) % PENDING_FLAG_SLOW_EVERY
+        ):
+            return
+        self.logger.warning(
+            "Nuki %s: state-changed bit still set without a Bluetooth callback; "
+            "polling (attempt %s)",
+            self.address,
+            attempt,
+        )
+        self.ble_device = service_info.device
+        self._last_service_info = service_info
+        self._debounced_poll.async_schedule_call()
 
     @callback
     def _nuki_device_callback(self, command: NukiConst.NukiCommand = None) -> None:
